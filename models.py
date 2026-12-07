@@ -88,7 +88,7 @@ def adam_quantized(grad, th0, steps, lr, qgrid):
 
 # ------------------------------------------------------------------------------------------- joint cosine model
 def fit_cosine(ctx, feats, *, tau=8.0, lam_w=1e-2, lam_r=1e-1, use_resid=True, stock_bias=True, decay=0.5,
-               pos_weight=None, iters=400, seed=0, optimizer='lbfgs', lr=0.02, qgrid=2.0 ** -30, return_raw=False):
+               pos_weight=None, iters=400, seed=0, optimizer='lbfgs', lr=0.02, qgrid=2.0 ** -30, return_raw=False, k=K):
     """Learn investor vectors U and a linear map W from stock features so that tau*cos(u_i, x_j W + r_j) + b_j
     predicts holdings (weighted logistic loss over all investor x listed-stock pairs).  r_j is a free correction
     for stocks with holdings history (zero for stocks never seen); b_j absorbs popularity in training only.
@@ -100,8 +100,8 @@ def fit_cosine(ctx, feats, *, tau=8.0, lam_w=1e-2, lam_r=1e-1, use_resid=True, s
     # training targets: every public quarter, newer quarters weigh more; only stocks listed at that quarter-end
     Ys, Ws = [], []
     listed = ctx.listing_dates
-    for k, q in enumerate(qs):
-        w = decay ** (len(qs) - 1 - k)
+    for qi, q in enumerate(qs):
+        w = decay ** (len(qs) - 1 - qi)
         filed = set(ctx.filings[ctx.filings.quarter_end == q].manager_id)
         h = ctx.holdings[ctx.holdings.quarter_end == q]
         Y = np.zeros((len(mgrs), len(stocks)))
@@ -116,11 +116,11 @@ def fit_cosine(ctx, feats, *, tau=8.0, lam_w=1e-2, lam_r=1e-1, use_resid=True, s
     seen = (Wt.sum((0, 1)) > 0) & (Y.sum((0, 1)) > 0)             # stocks with some holder in training
     n, m = len(mgrs), len(stocks)
     rng = np.random.default_rng(seed)
-    U0 = rng.standard_normal((n, K)) * 0.1
-    W0 = rng.standard_normal((p, K)) * 0.1
-    R0 = np.zeros((m, K))
+    U0 = rng.standard_normal((n, k)) * 0.1
+    W0 = rng.standard_normal((p, k)) * 0.1
+    R0 = np.zeros((m, k))
     b0 = np.zeros(m + 1)
-    shapes = [(n, K), (p, K), (m, K), (m + 1,)]
+    shapes = [(n, k), (p, k), (m, k), (m + 1,)]
     sizes = [a * b for a, b in shapes[:3]] + [m + 1]
 
     def unpack(th):
@@ -163,6 +163,8 @@ def fit_cosine(ctx, feats, *, tau=8.0, lam_w=1e-2, lam_r=1e-1, use_resid=True, s
         th = adam_quantized(lambda t: f(t)[1], th0, iters, lr, qgrid)
     U, Wm, R, b = unpack(th)
     V = Xf @ Wm + (R * seen[:, None] if use_resid else 0)
+    if k < K:                                             # unused dimensions are zero: cosines unchanged
+        V = np.hstack([V, np.zeros((len(V), K - k))]); U = np.hstack([U, np.zeros((len(U), K - k))])
     return pack(ctx, V, U)
 
 

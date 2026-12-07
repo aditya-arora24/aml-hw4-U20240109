@@ -5,7 +5,8 @@ import pandas as pd
 texts = pd.read_parquet('cache/texts.parquet')
 emb = pd.read_parquet('cache/emb_bge.parquet')
 ext = texts.merge(emb, on=['stock_id', 'version'], how='left', validate='one_to_one')
-ext['sic'] = ext.sic.astype(float)
+ext['sic'] = ext.sic.astype(float)                       # from the header of the dated filing itself
+ext = ext.drop(columns=['sic_profile'], errors='ignore')  # today's EDGAR profile: not used, not shipped
 ext['embedding_model'] = 'BAAI/bge-base-en-v1.5@70e8c52057794ed37381f7da00a03097927500a7'
 assert ext[[c for c in emb.columns if c.startswith('e')]].notna().all().all()
 ext.to_parquet('external.parquet', index=False)

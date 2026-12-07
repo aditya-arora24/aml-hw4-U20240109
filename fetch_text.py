@@ -7,6 +7,7 @@ Which document (every one filed strictly before the date that matters):
 From each document we keep the business section (10-K Item 1, 20-F Item 4, prospectus "Business", falling back to the
 "Prospectus Summary"), strip the company's own name and ticker, and store the first ~2,500 words.
 Output: cache/texts.parquet (stock_id, version, form, filing_date, accession, url, sic, sic_desc, n_words, text).
+The SIC code is read from the header of the same filing, so it is dated by that filing.
 """
 import re
 import sys
@@ -94,6 +95,13 @@ def pick(rows, forms, before):
     return c[0] if c else None
 
 
+def dated_sic(cik, accession):
+    """SIC code as printed in the header of the filing itself (so it is dated by that filing)."""
+    hdr = get(f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{accession.replace('-', '')}/{accession}.hdr.sgml")
+    m = re.search(r'<ASSIGNED-SIC>\s*(\d+)', hdr or '')
+    return float(m.group(1)) if m else None
+
+
 def doc_url(cik, row):
     return f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{row['accessionNumber'].replace('-', '')}/{row['primaryDocument']}"
 
@@ -135,6 +143,10 @@ def one_stock(r):
             words = scrub(sec, r.company_name, r.ticker).split()[:MAX_WORDS]
             rec.update(form=row['form'], filing_date=row['filingDate'], accession=row['accessionNumber'],
                        url=doc_url(r.sec_cik, row), section=how, n_words=len(words), text=' '.join(words))
+            sic_f = dated_sic(r.sec_cik, row['accessionNumber'])
+            rec['sic_profile'] = rec['sic']                  # EDGAR company profile today (for reference only)
+            if sic_f is not None:
+                rec['sic'] = sic_f                           # the SIC used: from the dated filing header
         out.append(rec)
     return out
 

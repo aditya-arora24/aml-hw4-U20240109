@@ -2,13 +2,13 @@
 
     python make_vectors.py [DATA_DIR] [EXTERNAL_PARQUET]        (defaults: data/  external.parquet)
 
-Needs only numpy and pandas (+pyarrow for parquet).  Deterministic across machines: fixed seeds, and the optimiser
-rounds every gradient to a fixed grid so last-bit floating-point differences cannot change the result.
+Needs only numpy and pandas (+pyarrow for parquet).  Deterministic across machines: fixed seeds, text components
+rounded to 1e-4 and every gradient rounded to 2^-30, so last-bit floating-point differences cannot change the result.
 
 Inputs
   DATA_DIR/holdings.csv, filings.csv, companies.csv, manager_info.csv   (the course files)
   external.parquet: one row per (stock, document): SEC EDGAR filing metadata, the company's business description with
-      its own name removed, its SIC code, and the 768-d embedding of that text by BAAI/bge-base-en-v1.5 at revision
+      its own name removed, its SIC code (from that filing's header), and the 768-d embedding of that text by BAAI/bge-base-en-v1.5 at revision
       70e8c52057794ed37381f7da00a03097927500a7 (computed locally by embed.py).
 Model (see design.md)
   stock j:     v_j = x_j W + r_j      x_j = [whitened text components, SIC one-hots, new-listing flag, 1]
@@ -67,6 +67,7 @@ def stock_features(companies, ext, date, n_text):
     for j in range(k):                                           # deterministic sign
         if Z[fit, j][np.argmax(np.abs(Z[fit, j]))] < 0:
             Z[:, j] *= -1
+    Z = np.round(Z, 4)       # SVD results differ ~1e-12 across machines/LAPACK builds; rounding makes inputs identical
     X = pd.DataFrame(Z, index=companies.stock_id, columns=[f't{j}' for j in range(k)])
     S = sic_features(t.sic.astype(float).values)
     S.index = companies.stock_id

@@ -112,8 +112,9 @@ def run_ipo(fit, cache=None):
                 good = cos(Ma[i], Sa[a['stock']]) + cos(Mb[j], Sb[b['stock']])
                 bad = cos(Mb[i], Sb[b['stock']]) + cos(Ma[j], Sa[a['stock']])
                 res.append(1.0 if good > bad else 0.5 if good == bad else 0.0)
-        pair_scores.append(np.mean(res))
-    return np.nanmean(list(t1.values())), np.mean(pair_scores), t1
+        pair_scores.append((a['stock'], b['stock'], np.mean(res)))
+    run_ipo.pairs = pair_scores
+    return np.nanmean(list(t1.values())), np.mean([p[2] for p in pair_scores]), t1
 
 
 # ------------------------------------------------------------------------------------------- R3
@@ -150,15 +151,20 @@ def run_new_holdings(fit, which='R3a'):
                 continue
             res.append(auc([cos(Mv[i], S[s]) for s in cg], lab))
         if res:
-            scores.append(np.mean(res))
-    return np.mean(scores), len(scores)
+            scores.append((i, np.mean(res)))
+    run_new_holdings.per_investor = scores
+    return np.mean([x[1] for x in scores]), len(scores)
 
 
 def run_all(fit, name=''):
     t1, t2, per = run_ipo(fit)
+    pairs = list(run_ipo.pairs)
     r3a, n3a = run_new_holdings(fit, 'R3a')
+    inv3a = list(run_new_holdings.per_investor)
     r3b, n3b = run_new_holdings(fit, 'R3b')
+    inv3b = list(run_new_holdings.per_investor)
     out = dict(model=name, T1=round(t1, 4), T2=round(t2, 4), T3a=round(r3a, 4), T3b=round(r3b, 4))
+    run_all.detail = dict(t1=per, pairs=pairs, t3a=inv3a, t3b=inv3b)
     return out, per
 
 

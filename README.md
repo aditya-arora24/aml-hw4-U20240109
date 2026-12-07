@@ -19,6 +19,15 @@ python embed.py bge       # bge-base-en-v1.5 at the pinned revision, run locally
 python build_external.py  # -> external.parquet
 ```
 
-**Rehearsal tests** of the three evaluation tests on 2025 data, using only information public at each simulated decision date: `rehearse.py`, `exp.py`, `grid.py`.
+**Rehearsal tests** of the three evaluation tests on 2025 data, using only information public at each simulated decision date (`rehearse.py`):
+
+```bash
+python final_eval.py          # final model and every ablation in design.md (5-seed ensembles)
+python baselines_eval.py      # random, breadth, holdings-SVD and text-only baselines
+python summarise.py           # means, 90% bootstrap intervals, paired differences
+python same_vector_eval.py    # answer 3: every stock given the same vector
+```
+
+`exp.py` and `grid.py` are the earlier exploration (L-BFGS optimiser, before the reproducible one); the reported numbers come from the scripts above.
 
 See `design.md` for the design and `answers.md` for the six questions.

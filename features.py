@@ -39,6 +39,13 @@ def text_matrix(texts, emb, date):
     return E, t.filing_date.fillna('9999').values
 
 
+def sic_asof(texts, date):
+    """SIC per stock from the header of the document used at `date` (annual report version or prospectus)."""
+    version = 'final' if date >= FINAL else 'rehearsal'
+    t = texts[(texts.version == 'ipo') | (texts.version == version)].set_index('stock_id')
+    return t.sic.astype(float)
+
+
 def build(date, texts, emb, sic_by_stock, n_text=24, sic=True, new_flag=True, text_scale=1.0):
     """Feature table (all 197 stocks) for a decision date: whitened top-n_text principal components of the text
     embeddings (fitted on texts filed before `date`), SIC one-hots, new-listing flag, constant."""
@@ -53,9 +60,10 @@ def build(date, texts, emb, sic_by_stock, n_text=24, sic=True, new_flag=True, te
         for j in range(k):                                               # fix sign for reproducibility
             if Z[fit, j][np.argmax(np.abs(Z[fit, j]))] < 0:
                 Z[:, j] *= -1
+        Z = np.round(Z, 4)   # SVD results differ ~1e-12 across machines/LAPACK builds; rounding makes inputs identical
         parts.append(pd.DataFrame(Z * text_scale, index=C.stock_id, columns=[f't{j}' for j in range(k)]))
     if sic:
-        S = sic_features(C.stock_id.map(sic_by_stock).values)
+        S = sic_features(C.stock_id.map(sic_asof(texts, date)).values)
         S.index = C.stock_id
         parts.append(S)
     X = pd.concat(parts, axis=1) if parts else pd.DataFrame(index=C.stock_id)
