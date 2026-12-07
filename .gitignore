@@ -1,0 +1,8 @@
+# course data files are not redistributed (only external.parquet + the two tables are allowed as data)
+data/
+cache/
+.venv/
+.venv-embed/
+__pycache__/
+*.pyc
+.DS_Store
