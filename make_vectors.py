@@ -7,13 +7,17 @@ rounded to 1e-4 and every gradient rounded to 2^-30, so last-bit floating-point 
 
 Inputs
   DATA_DIR/holdings.csv, filings.csv, companies.csv, manager_info.csv   (the course files)
-  external.parquet: one row per (stock, document): SEC EDGAR filing metadata, the company's business description with
-      its own name removed, its SIC code (from that filing's header), and the 768-d embedding of that text by BAAI/bge-base-en-v1.5 at revision
-      70e8c52057794ed37381f7da00a03097927500a7 (computed locally by embed.py).
+  external.parquet (kind='document'): one row per (stock, document): SEC EDGAR filing metadata, the company's business
+      description with its own name removed, its SIC code (from that filing's header), and the 768-d embedding of that text by BAAI/bge-base-en-v1.5 at revision
+      70e8c52057794ed37381f7da00a03097927500a7 (computed locally by embed.py);
+      (kind='investor') 13F features per investor; (kind='extra_holding') positions in other 2025 new listings, both
+      from 13F-HR reports filed before 2 March 2026 (fetch_13f.py, build_external.py).
 Model (see design.md)
   stock j:     v_j = x_j W + r_j      x_j = [whitened text components, SIC one-hots, new-listing flag, 1]
                r_j = free correction, only for stocks that some investor held in the training data (else 0)
-  investor i:  u_i free
+  investor i:  u_i = f_i + z_i A      z_i = features of its full 13F reports (new-listing appetite, breadth, turnover)
+  extra items: other 2025 new listings from the investors' full 13F reports (flag and constant only) join the training
+               data, so the model learns who buys new listings
   fitted by minimising a weighted logistic loss of  tau * cos(u_i, v_j) + b_j  against "investor i reported stock j" over
   every 2025 quarter-end, investor that filed and stock listed by then, + ridge penalties (Adam, 600 steps, 5 seeds
   aligned and averaged).  b_j is used in training only; the published vectors are u_i and v_j, scored by cosine alone.
@@ -43,6 +47,8 @@ STEPS = 600          # Adam steps
 LR = 0.05            # Adam learning rate
 QGRID = 2.0 ** -30   # gradients are rounded to this grid (cross-machine reproducibility)
 SEEDS = (0, 1, 2, 3, 4)
+LAM_U = 1e-3         # ridge on the free part of each investor vector (the rest comes from its 13F features)
+INV_COLS = ['inv_log_positions', 'inv_log_new', 'inv_new_share', 'inv_new_value_share', 'inv_turnover']
 
 
 # ------------------------------------------------------------------------------------------- features
@@ -56,6 +62,7 @@ def sic_features(sic):
 
 def stock_features(companies, ext, date, n_text):
     version = 'final' if date >= CUTOFF else 'rehearsal'
+    ext = ext[ext.kind == 'document']
     t = ext[(ext.version == 'ipo') | (ext.version == version)].set_index('stock_id').loc[companies.stock_id]
     E = t[[c for c in ext.columns if c.startswith('e') and c[1:].isdigit()]].values.astype(float)
     fdate = t.filing_date.fillna('9999').values
@@ -93,8 +100,8 @@ def adam_quantized(grad, th0, steps, lr, qgrid):
     return th
 
 
-def fit_cosine(holdings, filings, stocks, managers, listing_dates, feats, seed, tau=TAU, lam_w=LAM_W, lam_r=LAM_R,
-               decay=DECAY, steps=STEPS, lr=LR, qgrid=QGRID):
+def fit_cosine(holdings, filings, stocks, managers, listing_dates, feats, seed, inv_feats, tau=TAU, lam_w=LAM_W,
+               lam_r=LAM_R, lam_u=LAM_U, decay=DECAY, steps=STEPS, lr=LR, qgrid=QGRID):
     Xf = feats.loc[stocks].values.astype(float)
     p = Xf.shape[1]
     qs = sorted(filings.quarter_end.unique())
@@ -116,8 +123,10 @@ def fit_cosine(holdings, filings, stocks, managers, listing_dates, feats, seed, 
     rng = np.random.default_rng(seed)
     U0 = rng.standard_normal((n, K)) * 0.1
     W0 = rng.standard_normal((p, K)) * 0.1
-    shapes = [(n, K), (p, K), (m, K), (m + 1,)]
-    sizes = [a * b for a, b in shapes[:3]] + [m + 1]
+    Zi = inv_feats.loc[managers].values.astype(float)
+    qz = Zi.shape[1]
+    shapes = [(n, K), (p, K), (m, K), (m + 1,), (qz, K)]
+    sizes = [a * b for a, b in shapes[:3]] + [m + 1, qz * K]
 
     def unpack(th):
         out, o = [], 0
@@ -126,7 +135,8 @@ def fit_cosine(holdings, filings, stocks, managers, listing_dates, feats, seed, 
         return out
 
     def f(th):
-        U, Wm, R, b = unpack(th)
+        Uf, Wm, R, b, A = unpack(th)
+        U = Uf + Zi @ A                                  # investor = free part + map of its 13F features
         Rm = R * seen[:, None]
         V = Xf @ Wm + Rm
         nu = np.linalg.norm(U, axis=1, keepdims=True) + 1e-9
@@ -140,6 +150,7 @@ def fit_cosine(holdings, filings, stocks, managers, listing_dates, feats, seed, 
             L += np.sum(Wq * (np.logaddexp(0, S) - Yq * S))
             G += Wq * (sig - Yq)
         L += lam_w * np.sum(Wm ** 2) + lam_r * np.sum(Rm ** 2) + 1e-3 * np.sum((nu - 1) ** 2) + 1e-3 * np.sum((nv - 1) ** 2)
+        L += lam_u * np.sum(Uf ** 2) + lam_w * np.sum(A ** 2)
         gC = tau * G
         gUh, gVh = gC @ Vh, gC.T @ Uh
         gU = (gUh - np.sum(gUh * Uh, 1, keepdims=True) * Uh) / nu + 2e-3 * (nu - 1) * Uh
@@ -147,10 +158,13 @@ def fit_cosine(holdings, filings, stocks, managers, listing_dates, feats, seed, 
         gW = Xf.T @ gV + 2 * lam_w * Wm
         gR = (gV + 2 * lam_r * Rm) * seen[:, None]
         gb = np.concatenate([G.sum(0), [G.sum()]])
-        return L, np.concatenate([gU.ravel(), gW.ravel(), gR.ravel(), gb])
+        gA = Zi.T @ gU + 2 * lam_w * A
+        gUf = gU + 2 * lam_u * Uf
+        return L, np.concatenate([gUf.ravel(), gW.ravel(), gR.ravel(), gb, gA.ravel()])
 
-    th0 = np.concatenate([U0.ravel(), W0.ravel(), np.zeros(m * K), np.zeros(m + 1)])
-    U, Wm, R, b = unpack(adam_quantized(lambda t: f(t)[1], th0, steps, lr, qgrid))
+    th0 = np.concatenate([U0.ravel(), W0.ravel(), np.zeros(m * K), np.zeros(m + 1), np.zeros(qz * K)])
+    Uf, Wm, R, b, A = unpack(adam_quantized(lambda t: f(t)[1], th0, steps, lr, qgrid))
+    U = Uf + Zi @ A
     V = Xf @ Wm + R * seen[:, None]
     return V, U
 
@@ -183,11 +197,26 @@ def main(data_dir='data', ext_path='external.parquet'):
     feats = stock_features(C, ext, CUTOFF, N_TEXT)
     stocks, managers = list(C.stock_id), list(M.manager_id)
     listing = dict(zip(C.stock_id, C.listing_date.fillna('')))
+    # investors' full 13F reports (filed before the cutoff): features, and holdings of other 2025 new listings, which are
+    # added as extra training items (new-listing flag and constant only) so the model learns who buys new listings
+    inv = ext[ext.kind == 'investor'].set_index('manager_id')[INV_COLS]
+    xh = ext[ext.kind == 'extra_holding']
+    xh = xh[xh.filing_date < CUTOFF]
+    extra = sorted(xh.stock_id.unique())
+    first = xh.groupby('stock_id').first_quarter.first()
+    H = pd.concat([H, xh[['quarter_end', 'manager_id', 'stock_id', 'filing_date']]], ignore_index=True)
+    xf = pd.DataFrame(0.0, index=extra, columns=feats.columns)
+    xf['new_listing'] = 1.0
+    xf['const'] = 1.0
+    feats = pd.concat([feats, xf])
+    listing.update({x: first[x] for x in extra})
+    train_stocks = stocks + extra
     sols = []
     for seed in SEEDS:                                   # five seeds, aligned and averaged: less dependence on one start
-        V, U = fit_cosine(H, F, stocks, managers, listing, feats, seed)
+        V, U = fit_cosine(H, F, train_stocks, managers, listing, feats, seed, inv)
         sols.append((unit(V), unit(U)))
     V, U = procrustes_average(sols)
+    V = V[:len(stocks)]                                  # publish the 197 stocks only
     cols = [f'd{j}' for j in range(1, K + 1)]
     s = pd.DataFrame(V, columns=cols); s.insert(0, 'stock_id', stocks)
     u = pd.DataFrame(U, columns=cols); u.insert(0, 'manager_id', managers)

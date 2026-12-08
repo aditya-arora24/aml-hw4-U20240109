@@ -45,7 +45,8 @@ S = {n: stats(r) for n, r in recs.items()}
 fp, fb = S['final']
 order = [n for n in ['base_random', 'base_breadth', 'base_holdings_svd', 'base_text_profile', 'sic_only',
                      'text_only_no_sic', 'no_new_flag', 'no_residual', 'text16', 'text32', 'dims4', 'dims8',
-                     'tau5', 'tau12', 'lamw_1e-2', 'final'] if n in S]
+                     'tau5', 'tau12', 'lamw_1e-2'] if n in S]
+order += sorted(n for n in S if n not in order and n != 'final') + ['final']
 print(f"{'model':20s}" + ''.join(f'{k:>24s}' for k in fp))
 for n in order:
     p, b = S[n]

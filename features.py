@@ -71,3 +71,78 @@ def build(date, texts, emb, sic_by_stock, n_text=24, sic=True, new_flag=True, te
         X['new_listing'] = (C.status != 'established').astype(float).values
     X['const'] = 1.0
     return X
+
+
+# ------------------------------------------------------------------------------------------- investor features
+BASE_PERIOD = '2024-12-31'
+
+
+def investor_features(raw, date, managers):
+    """Investor features from full 13F reports filed before `date` (all securities, options excluded).
+    new names = CUSIPs held by some investor in a report after BASE_PERIOD but by none at BASE_PERIOD (in practice new
+    listings and spin-offs).  Per investor, from its latest public report: log positions, log count / share of
+    positions / share of value in new names, and turnover (share of positions not held in its previous report).
+    Standardised across investors (missing -> 0)."""
+    pub = raw[raw.filing_date < date]
+    base = set(pub.loc[pub.period == BASE_PERIOD, 'cusip'])
+    later = pub[pub.period > BASE_PERIOD]
+    new_names = set(later.cusip) - base
+    rows = {}
+    for m, g in pub.groupby('manager_id'):
+        periods = sorted(g.period.unique())
+        cur = g[g.period == periods[-1]]
+        cus = set(cur.cusip)
+        isnew = cur.cusip.isin(new_names)
+        prev = set(g.loc[g.period == periods[-2], 'cusip']) if len(periods) > 1 else None
+        rows[m] = dict(
+            log_positions=np.log1p(len(cus)),
+            log_new=np.log1p(isnew.sum()),
+            new_share=isnew.mean() if len(cur) else np.nan,
+            new_value_share=cur.value[isnew].sum() / max(cur.value.sum(), 1e-9),
+            turnover=len(cus - prev) / max(len(cus), 1) if prev is not None else np.nan)
+    Z = pd.DataFrame.from_dict(rows, orient='index').reindex(managers)
+    Z = (Z - Z.mean()) / Z.std(ddof=0).replace(0, 1)
+    return Z.fillna(0.0)
+
+
+# ------------------------------------------------------------------------------------------- extra new-listing items
+def _norm_name(s):
+    import re
+    w = re.sub(r'[^a-z0-9 ]', ' ', str(s).lower().replace("'", '')).split()
+    w = [x for x in w if x not in ('inc', 'corp', 'corporation', 'co', 'ltd', 'plc', 'holdings', 'holding', 'group',
+                                    'class', 'a', 'the', 'n', 'v', 'nv', 'sa', 'ag', 'llc', 'com', 'ord', 'shs')]
+    return ' '.join(w[:2])
+
+
+def extra_new_listings(raw, date, companies, min_holders=3):
+    """Other new listings from full 13F reports filed before `date`: CUSIPs held by nobody at BASE_PERIOD and by at least
+    `min_holders` investors in some later public report, excluding names matching one of the 197 stocks.
+    Returns holdings rows shaped like holdings.csv (stock_id 'X<cusip>') and each item's first quarter."""
+    pub = raw[raw.filing_date < date]
+    base = set(pub.loc[pub.period == BASE_PERIOD, 'cusip'])
+    later = pub[(pub.period > BASE_PERIOD) & ~pub.cusip.isin(base)]
+    ours = set(companies.company_name.map(_norm_name))
+    base_names = set(pub.loc[pub.period == BASE_PERIOD, 'name'].map(_norm_name))   # new CUSIP of an old issuer
+    later = later[~later.name.map(_norm_name).isin(ours | base_names)]
+    holders = later.groupby(['cusip', 'period']).manager_id.nunique().groupby('cusip').max()
+    keep = holders[holders >= min_holders].index
+    rows = later[later.cusip.isin(keep)].copy()
+    rows['stock_id'] = 'X' + rows.cusip
+    first = rows.groupby('stock_id').period.min()
+    h = rows.rename(columns={'period': 'quarter_end'})[['quarter_end', 'manager_id', 'stock_id', 'value', 'shares', 'filing_date']]
+    return h.rename(columns={'value': 'value_usd'}), first
+
+
+def augment(ctx, feats, raw, companies, min_holders=3):
+    """Copy of ctx and feats with the extra new-listing items appended (flag = 1, constant = 1, other features 0)."""
+    import copy
+    h, first = extra_new_listings(raw, ctx.date, companies, min_holders)
+    c = copy.copy(ctx)
+    c.holdings = pd.concat([ctx.holdings, h], ignore_index=True)
+    c.stocks = list(ctx.stocks) + list(first.index)
+    c.listing_dates = dict(ctx.listing_dates, **first.to_dict())
+    extra = pd.DataFrame(0.0, index=first.index, columns=feats.columns)
+    if 'new_listing' in extra:
+        extra['new_listing'] = 1.0
+    extra['const'] = 1.0
+    return c, pd.concat([feats, extra])

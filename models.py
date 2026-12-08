@@ -88,7 +88,8 @@ def adam_quantized(grad, th0, steps, lr, qgrid):
 
 # ------------------------------------------------------------------------------------------- joint cosine model
 def fit_cosine(ctx, feats, *, tau=8.0, lam_w=1e-2, lam_r=1e-1, use_resid=True, stock_bias=True, decay=0.5,
-               pos_weight=None, iters=400, seed=0, optimizer='lbfgs', lr=0.02, qgrid=2.0 ** -30, return_raw=False, k=K):
+               pos_weight=None, iters=400, seed=0, optimizer='lbfgs', lr=0.02, qgrid=2.0 ** -30, return_raw=False, k=K,
+               inv_feats=None, lam_u=0.0):
     """Learn investor vectors U and a linear map W from stock features so that tau*cos(u_i, x_j W + r_j) + b_j
     predicts holdings (weighted logistic loss over all investor x listed-stock pairs).  r_j is a free correction
     for stocks with holdings history (zero for stocks never seen); b_j absorbs popularity in training only.
@@ -120,8 +121,10 @@ def fit_cosine(ctx, feats, *, tau=8.0, lam_w=1e-2, lam_r=1e-1, use_resid=True, s
     W0 = rng.standard_normal((p, k)) * 0.1
     R0 = np.zeros((m, k))
     b0 = np.zeros(m + 1)
-    shapes = [(n, k), (p, k), (m, k), (m + 1,)]
-    sizes = [a * b for a, b in shapes[:3]] + [m + 1]
+    Zi = inv_feats.loc[mgrs].values.astype(float) if inv_feats is not None else np.zeros((n, 0))
+    qz = Zi.shape[1]
+    shapes = [(n, k), (p, k), (m, k), (m + 1,), (qz, k)]
+    sizes = [a * b for a, b in shapes[:3]] + [m + 1, qz * k]
 
     def unpack(th):
         out, o = [], 0
@@ -130,7 +133,8 @@ def fit_cosine(ctx, feats, *, tau=8.0, lam_w=1e-2, lam_r=1e-1, use_resid=True, s
         return out
 
     def f(th):
-        U, Wm, R, b = unpack(th)
+        Uf, Wm, R, b, A = unpack(th)
+        U = Uf + Zi @ A                                   # investor = free part + map of its 13F features
         Rm = R * seen[:, None] if use_resid else R * 0
         V = Xf @ Wm + Rm
         nu = np.linalg.norm(U, axis=1, keepdims=True) + 1e-9
@@ -147,6 +151,7 @@ def fit_cosine(ctx, feats, *, tau=8.0, lam_w=1e-2, lam_r=1e-1, use_resid=True, s
             L += np.sum(Wq * (np.logaddexp(0, S) - Yq * S))
             G += Wq * (sig - Yq)
         L += lam_w * np.sum(Wm ** 2) + lam_r * np.sum(Rm ** 2) + 1e-3 * np.sum((nu - 1) ** 2) + 1e-3 * np.sum((nv - 1) ** 2)
+        L += lam_u * np.sum(Uf ** 2) + lam_w * np.sum(A ** 2)
         gC = tau * G
         gUh, gVh = gC @ Vh, gC.T @ Uh
         gU = (gUh - np.sum(gUh * Uh, 1, keepdims=True) * Uh) / nu + 2e-3 * (nu - 1) * Uh
@@ -154,14 +159,17 @@ def fit_cosine(ctx, feats, *, tau=8.0, lam_w=1e-2, lam_r=1e-1, use_resid=True, s
         gW = Xf.T @ gV + 2 * lam_w * Wm
         gR = (gV + 2 * lam_r * Rm) * (seen[:, None] if use_resid else 0)
         gb = np.concatenate([G.sum(0) * (1 if stock_bias else 0), [G.sum()]])
-        return L, np.concatenate([gU.ravel(), gW.ravel(), gR.ravel(), gb])
+        gA = Zi.T @ gU + 2 * lam_w * A
+        gUf = gU + 2 * lam_u * Uf
+        return L, np.concatenate([gUf.ravel(), gW.ravel(), gR.ravel(), gb, gA.ravel()])
 
-    th0 = np.concatenate([U0.ravel(), W0.ravel(), R0.ravel(), b0])
+    th0 = np.concatenate([U0.ravel(), W0.ravel(), R0.ravel(), b0, np.zeros(qz * k)])
     if optimizer == 'lbfgs':
         th = minimize(f, th0, jac=True, method='L-BFGS-B', options=dict(maxiter=iters, gtol=1e-9, ftol=1e-12)).x
     else:
         th = adam_quantized(lambda t: f(t)[1], th0, iters, lr, qgrid)
-    U, Wm, R, b = unpack(th)
+    Uf, Wm, R, b, A = unpack(th)
+    U = Uf + Zi @ A
     V = Xf @ Wm + (R * seen[:, None] if use_resid else 0)
     if k < K:                                             # unused dimensions are zero: cosines unchanged
         V = np.hstack([V, np.zeros((len(V), K - k))]); U = np.hstack([U, np.zeros((len(U), K - k))])
